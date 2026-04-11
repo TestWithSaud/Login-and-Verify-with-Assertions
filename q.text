@@ -1,0 +1,301 @@
+this is a foundational question for any government platform with multiple user roles — and it's especially relevant to systems like Ajeer where you might have employers, contractors, inspectors, and admin users all seeing different dashboards and permissions.
+The Core Problem: Why Login Per Test Breaks at Scale
+Imagine you have 50 tests across 4 user roles. Without saved auth state, that's 200 login operations — each one hitting the login page, filling credentials, submitting the form, waiting for redirect, and verifying the dashboard loads. Every single login is a point of failure that has nothing to do with what the test actually validates.
+This creates two compounding problems. First, reliability degrades multiplicatively — if login has a 98% success rate (which sounds great), across 200 executions you'd expect roughly 4 false failures per run. That's enough to make the entire suite untrustworthy. Second, execution time scales linearly — if login takes 3 seconds, that's 10 minutes of your CI pipeline spent doing nothing but logging in.
+Saved authentication state solves both problems by decoupling "can the user log in" from "does this feature work for this role."
+How storageState Works Under the Hood
+When Playwright saves a storageState, it captures a snapshot of everything the browser needs to maintain an authenticated session:
+typescript// What storageState actually captures
+{
+  "cookies": [
+    {
+      "name": "session_id",
+      "value": "abc123xyz",
+      "domain": ".ajeer.com.sa",
+      "path": "/",
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Lax"
+    }
+  ],
+  "origins": [
+    {
+      "origin": "https://ajeer.com.sa",
+      "localStorage": [
+        {
+          "name": "auth_token",
+          "value": "eyJhbGciOiJIUzI1NiIs..."
+        },
+        {
+          "name": "user_role",
+          "value": "employer"
+        }
+      ]
+    }
+  ]
+}
+When a test uses this state, Playwright injects these cookies and localStorage entries before the first navigation. The browser opens already authenticated — no login page, no form interaction, no redirect wait.
+Architecture for Multi-Role Testing
+Here's the complete setup for role-based auth state management:
+Global Setup — Authenticate All Roles Once
+typescript// global-setup.ts
+import { chromium, type FullConfig } from '@playwright/test';
+
+// Define your role configurations
+const ROLES = {
+  employer: {
+    username: process.env.EMPLOYER_USER!,
+    password: process.env.EMPLOYER_PASS!,
+    storageStatePath: './auth-states/employer.json',
+    expectedUrl: '/employer/dashboard',
+  },
+  contractor: {
+    username: process.env.CONTRACTOR_USER!,
+    password: process.env.CONTRACTOR_PASS!,
+    storageStatePath: './auth-states/contractor.json',
+    expectedUrl: '/contractor/dashboard',
+  },
+  inspector: {
+    username: process.env.INSPECTOR_USER!,
+    password: process.env.INSPECTOR_PASS!,
+    storageStatePath: './auth-states/inspector.json',
+    expectedUrl: '/inspector/dashboard',
+  },
+  admin: {
+    username: process.env.ADMIN_USER!,
+    password: process.env.ADMIN_PASS!,
+    storageStatePath: './auth-states/admin.json',
+    expectedUrl: '/admin/dashboard',
+  },
+} as const;
+
+async function globalSetup(config: FullConfig) {
+  const browser = await chromium.launch();
+
+  for (const [roleName, roleConfig] of Object.entries(ROLES)) {
+    console.log(`Authenticating role: ${roleName}`);
+    const context = await browser.newContext();
+    const page = await context.newPage();
+
+    try {
+      await page.goto('/login');
+
+      await page.getByRole('textbox', { name: 'Username' })
+        .fill(roleConfig.username);
+      await page.getByRole('textbox', { name: 'Password' })
+        .fill(roleConfig.password);
+      await page.getByRole('button', { name: 'Sign In' }).click();
+
+      // Wait for role-specific dashboard to confirm auth succeeded
+      await page.waitForURL(roleConfig.expectedUrl, { timeout: 15_000 });
+
+      // Save the authenticated state to a JSON file
+      await context.storageState({ path: roleConfig.storageStatePath });
+      console.log(`Auth state saved for: ${roleName}`);
+    } catch (error) {
+      console.error(`Failed to authenticate ${roleName}:`, error);
+      throw error; // Fail fast — don't run tests with broken auth
+    } finally {
+      await context.close();
+    }
+  }
+
+  await browser.close();
+}
+
+export default globalSetup;
+Config — Map Projects to Roles
+typescript// playwright.config.ts
+import { defineConfig } from '@playwright/test';
+
+export default defineConfig({
+  globalSetup: './global-setup.ts',
+
+  projects: [
+    // Login tests run WITHOUT saved state (they test login itself)
+    {
+      name: 'login-tests',
+      testDir: './tests/login',
+      use: {
+        storageState: undefined, // No pre-auth — fresh browser
+      },
+    },
+
+    // Role-specific test suites with pre-authenticated state
+    {
+      name: 'employer-tests',
+      testDir: './tests/employer',
+      use: {
+        storageState: './auth-states/employer.json',
+      },
+    },
+    {
+      name: 'contractor-tests',
+      testDir: './tests/contractor',
+      use: {
+        storageState: './auth-states/contractor.json',
+      },
+    },
+    {
+      name: 'inspector-tests',
+      testDir: './tests/inspector',
+      use: {
+        storageState: './auth-states/inspector.json',
+      },
+    },
+    {
+      name: 'admin-tests',
+      testDir: './tests/admin',
+      use: {
+        storageState: './auth-states/admin.json',
+      },
+    },
+  ],
+});
+Test Files — Clean and Focused
+Notice how the tests themselves have zero login logic:
+typescript// tests/employer/contract-management.spec.ts
+import { test, expect } from '@playwright/test';
+
+// No login setup needed — storageState handles it
+
+test.describe('Employer Contract Management', () => {
+
+  test('Verify employer can view active contracts list', async ({ page }) => {
+    // Page opens already authenticated as employer
+    await page.goto('/employer/contracts');
+
+    await expect(
+      page.getByRole('heading', { name: 'Active Contracts' })
+    ).toBeVisible();
+
+    // Verify employer-specific data is present
+    await expect(
+      page.getByRole('table', { name: 'Contracts' })
+    ).toBeVisible();
+
+    const rowCount = await page.getByRole('row').count();
+    expect(rowCount).toBeGreaterThan(1); // Header + at least one data row
+  });
+
+  test('Verify employer cannot access inspector audit page', async ({ page }) => {
+    // Negative test: role-based access control
+    await page.goto('/inspector/audits');
+
+    // Should be redirected or shown access denied
+    await expect(
+      page.getByText('Access Denied')
+    ).toBeVisible();
+  });
+});
+typescript// tests/inspector/field-inspection.spec.ts
+import { test, expect } from '@playwright/test';
+
+test.describe('Inspector Field Operations', () => {
+
+  test('Verify inspector can submit inspection report', async ({ page }) => {
+    await page.goto('/inspector/new-inspection');
+
+    await page.getByRole('combobox', { name: 'Establishment' })
+      .selectOption({ label: 'Test Establishment' });
+
+    await page.getByRole('textbox', { name: 'Findings' })
+      .fill('All compliance requirements met');
+
+    await page.getByRole('button', { name: 'Submit Report' }).click();
+
+    await expect(
+      page.getByText('Report submitted successfully')
+    ).toBeVisible();
+  });
+});
+How This Improves Reliability
+The reliability improvement comes from reducing the failure surface area of each test. Here's the concrete impact:
+Without storageState, every test has this chain of dependencies: navigate to login → find username field → type credentials → find password field → type credentials → find submit button → click → wait for redirect → verify dashboard → then start the actual test. That's roughly 8-10 potential failure points before the test even begins its real work.
+With storageState, the chain becomes: inject cookies/localStorage → navigate to target page → start the actual test. The failure surface drops from ~10 steps to ~2.
+There's also a subtler reliability gain. Login pages are often the most fragile part of a web application — they have CAPTCHA mechanisms, rate limiting, OTP flows, session concurrency limits, and anti-bot protections. By logging in once in global setup and reusing that state, you interact with all those defensive mechanisms exactly once per CI run instead of once per test.
+How This Improves Scalability
+Scalability works on three dimensions here:
+Adding new roles requires only adding an entry to the ROLES object in global setup and a new project in the config. The test files themselves don't change at all.
+Adding new tests within a role requires zero auth-related code. A new team member writing their first test doesn't need to understand the login flow — they just put their spec file in the right directory and it works.
+Parallel execution becomes straightforward because each project can run in its own worker with its own isolated auth state. Playwright's built-in parallelism handles this naturally:
+typescript// playwright.config.ts
+export default defineConfig({
+  workers: process.env.CI ? 4 : undefined,
+  fullyParallel: true,
+  // Each project's storageState is read-only, so parallel is safe
+});
+Since the auth state JSON files are read-only during test execution, there's no contention or race condition — ten tests can read from employer.json simultaneously without any conflict.
+Handling the Edge Cases
+Session Expiration
+If tokens expire during a long test run, you can add a validation check:
+typescript// helpers/auth-validator.ts
+import { test as base, expect } from '@playwright/test';
+
+export const test = base.extend({
+  page: async ({ page }, use) => {
+    // Before each test, verify the session is still valid
+    const response = await page.request.get('/api/auth/me');
+
+    if (response.status() === 401) {
+      throw new Error(
+        'Auth session expired during test run. ' +
+        'Consider increasing token TTL for test environments.'
+      );
+    }
+
+    await use(page);
+  },
+});
+Role Switching Within a Test
+Sometimes you need to test an interaction between roles — like an employer submitting a contract and an inspector reviewing it:
+typescripttest('Verify inspector can review employer-submitted contract', async ({ browser }) => {
+  // Step 1: Employer submits contract
+  const employerContext = await browser.newContext({
+    storageState: './auth-states/employer.json',
+  });
+  const employerPage = await employerContext.newPage();
+
+  await employerPage.goto('/employer/contracts/new');
+  await employerPage.getByRole('textbox', { name: 'Contract Title' })
+    .fill('Test Contract - Cross Role');
+  await employerPage.getByRole('button', { name: 'Submit' }).click();
+
+  // Capture the contract ID from the confirmation
+  const contractId = await employerPage
+    .getByTestId('contract-id').textContent();
+  await employerContext.close();
+
+  // Step 2: Inspector reviews the same contract
+  const inspectorContext = await browser.newContext({
+    storageState: './auth-states/inspector.json',
+  });
+  const inspectorPage = await inspectorContext.newPage();
+
+  await inspectorPage.goto(`/inspector/review/${contractId}`);
+  await expect(
+    inspectorPage.getByText('Test Contract - Cross Role')
+  ).toBeVisible();
+
+  await inspectorPage.getByRole('button', { name: 'Approve' }).click();
+  await expect(
+    inspectorPage.getByText('Contract approved')
+  ).toBeVisible();
+
+  await inspectorContext.close();
+});
+This pattern uses browser.newContext() with explicit storageState to switch roles mid-test without any login interaction. Each context is fully isolated — the employer and inspector sessions never interfere with each other.
+Keeping Auth Files Out of Version Control
+text# .gitignore
+auth-states/
+yaml# In GitHub Actions, the global setup generates them fresh each run
+- name: Run Playwright Tests
+  env:
+    EMPLOYER_USER: ${{ secrets.EMPLOYER_USER }}
+    EMPLOYER_PASS: ${{ secrets.EMPLOYER_PASS }}
+    CONTRACTOR_USER: ${{ secrets.CONTRACTOR_USER }}
+    CONTRACTOR_PASS: ${{ secrets.CONTRACTOR_PASS }}
+  run: npx playwright test
+The auth state files are ephemeral — generated at the start of each CI run by global setup, used during tests, and discarded afterward. Credentials live in environment secrets, never in the JSON files committed to the repo.
+The Bottom Line
+Saved authentication state transforms your test architecture from "every test must prove it can log in" to "login is validated once, features are validated everywhere." The reliability gain comes from removing the most fragile step from every test. The scalability gain comes from making role expansion a configuration change instead of a code change across dozens of test files. And the speed gain — which we haven't even emphasized — is substantial: four role logins taking 3 seconds each means 12 seconds of setup replacing what could be minutes of repeated authentication across a full suite.
